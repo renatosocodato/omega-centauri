@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (2026-12-24)
+
+- New command `omegacen upgrade`: master files of format version 1, or written before 0.3.0, are written again from their sources, so they gain dither and checksums on structure. The old file is kept in `retired/`, and `audit` follows the replacement.
+
 ## 0.3.0 (2026-12-24)
 
 Hardened after deliberate attempts to break it. Each case is now a test in `tests/test_adversarial.py`.

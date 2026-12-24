@@ -10,7 +10,7 @@ from . import __version__
 from . import certify
 from .capsule import derive
 from .model import SETTINGS
-from .pipeline import audit, run_pipeline
+from .pipeline import audit, run_pipeline, upgrade
 from .store import Master, Part
 
 TEMPLATE = """# Omega Centauri pipeline. Paths are relative to this file.
@@ -86,7 +86,8 @@ def main(argv=None):
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="command", required=True)
     for name, text in (("init", "write a omegacen.toml to edit"), ("run", "process everything new in the incoming folder"),
-                       ("audit", "check master files against the lineage")):
+                       ("audit", "check master files against the lineage"),
+                       ("upgrade", "write master files of an earlier format again, from their sources")):
         sub.add_parser(name, help=text).add_argument("--config", type=Path, default=Path("omegacen.toml"))
     p = sub.add_parser("info", help="summarise a file or a master folder")
     p.add_argument("path", type=Path)
@@ -111,6 +112,8 @@ def main(argv=None):
             return int(run_pipeline(a.config)["rejected"] > 0)
         elif a.command == "audit":
             return int(audit(a.config) > 0)
+        elif a.command == "upgrade":
+            return int(upgrade(a.config)["kept"] > 0)
         elif a.command == "extract":
             extract(a.path, a.cell, a.out, a.csv)
         elif a.command == "certify":
