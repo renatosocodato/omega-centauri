@@ -24,7 +24,7 @@ DEFAULTS = {"incoming": "incoming", "master": "packs/master", "compact": "packs/
 
 def load_config(path):
     path = Path(path).resolve()
-    c = tomllib.loads(path.read_text())
+    c = tomllib.loads(path.read_text(encoding="utf-8"))
     unknown = set(c) - {"paths", "run", "table", "steps"} | set(c.get("paths", {})) - set(DEFAULTS) | set(c.get("steps", {})) - set(STEPS)
     unknown |= set(c.get("run", {})) - {"cells_per_file", "workers", "exact", "margin", "dither"}
     if unknown:
@@ -179,7 +179,7 @@ def _build(inputs, staging, run, table, exclude, want_compact):
 @contextmanager
 def _lock(folder):
     """One run at a time per master folder."""
-    with open(folder / ".lock", "w") as h:
+    with open(folder / ".lock", "wb") as h:
         try:
             import fcntl
             fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -206,15 +206,13 @@ def read_ledger(path):
     """Entries, plus the length of the readable part. Only the last line can be cut, by a crash or a full disk."""
     entries, good = [], 0
     data = path.read_bytes() if path.exists() else b""
-    for n, line in enumerate(lines := data.splitlines(keepends=True), 1):
+    for n, line in enumerate(data.splitlines(keepends=True), 1):
+        if not line.endswith(b"\n"):
+            break  # only a line without its end can be a half-written one
         try:
-            if not line.endswith(b"\n"):
-                raise ValueError
             entries.append(json.loads(line))
         except ValueError:
-            if n < len(lines):
-                raise ValueError(f"{path.name}: line {n} is damaged; restore the file from a backup") from None
-            break
+            raise ValueError(f"{path.name}: line {n} is damaged; restore the file from a backup") from None
         good += len(line)
     return entries, good, len(data)
 
@@ -251,7 +249,7 @@ def run_pipeline(config, log=print):
         return os.path.relpath(p, base)
 
     def record(entries):
-        with paths["ledger"].open("a") as h:
+        with paths["ledger"].open("a", encoding="utf-8") as h:
             for e in entries:
                 h.write(json.dumps({"time": now(), "software": "omegacen " + __version__, **e}, ensure_ascii=False) + "\n")
             h.flush()
@@ -345,13 +343,13 @@ def write_catalog(paths, log=print):
     """One row per cell in the master, joined with the annotation table on `capsule_id`."""
     notes, fields = {}, []
     if paths["annotations"] and paths["annotations"].exists():
-        with paths["annotations"].open(newline="") as h:
+        with paths["annotations"].open(newline="", encoding="utf-8-sig") as h:
             reader = csv.DictReader(h)
             fields = [f for f in reader.fieldnames if f != "capsule_id"]
             notes = {r["capsule_id"]: r for r in reader}
     tmp, missing = paths["catalog"].with_suffix(".tmp"), 0
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    with Master(paths["master"]) as m, tmp.open("w", newline="") as h:
+    with Master(paths["master"]) as m, tmp.open("w", newline="", encoding="utf-8") as h:
         w = csv.writer(h, lineterminator="\n")
         w.writerow(["capsule_id", "file", "n_z", "n_y", "n_x", "source_sha256", *fields])
         for p in m.parts:
@@ -385,6 +383,12 @@ def audit(config, log=print):
                 continue  # already reported above
             if not compact_ok(paths["compact"] / f, ids):
                 bad.append(f"{f}: the compact copy is missing or damaged; the next run rebuilds it")
+                continue
+            try:
+                with Part(paths["compact"] / f) as p:
+                    p.check()
+            except ValueError:
+                bad.append(f"{f}: the compact copy has damaged values; delete it and the next run rebuilds it")
     for b in bad:
         log("PROBLEM " + b)
     log(f"{len(present)} files checked, {len(bad)} problems")

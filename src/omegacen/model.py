@@ -57,7 +57,6 @@ def check_cell(cell):
             step, top = cell.steps[name], float(np.abs(v.astype("f8")).max())
             need(np.isfinite(step) and step > 0, f"the step of {name} must be positive")
             need(top / step < 2**31 - 2, f"{name} is too large for step {step:g}")
-            need(np.spacing(np.float32(top)) <= step / 4, f"step {step:g} of {name} is finer than float32 can hold; store it exactly")
     need(set(cell.keys) <= set(cell.steps) <= set(cell.images), "steps or dither keys without an image")
     values = np.array(list(cell.features.values()), "f8")
     need((np.abs(values[np.isfinite(values)]) <= np.finfo("f4").max).all(), "a feature is too large for float32")
@@ -72,5 +71,6 @@ def compact(cell, margin=3):
         if margin:
             outline = ndi.binary_dilation(outline, iterations=margin)
         support = support & outline
-    return replace(cell, support=support, images={k: v for k, v in cell.images.items() if not k.startswith("raw_")},
+    images, steps, keys = ({k: v for k, v in d.items() if not k.startswith("raw_")} for d in (cell.images, cell.steps, cell.keys))
+    return replace(cell, support=support, images=images, steps=steps, keys=keys,
                    documents={k: v for k, v in cell.documents.items() if k == SETTINGS})

@@ -104,7 +104,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.command == "init":
-            with a.config.open("x") as h:
+            with a.config.open("x", encoding="utf-8") as h:
                 h.write(TEMPLATE)
             print(f"wrote {a.config}")
         elif a.command == "run":

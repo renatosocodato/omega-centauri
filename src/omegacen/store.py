@@ -41,6 +41,9 @@ def _encode(cell, name):
         return v
     key = cell.keys.get(name)
     v = quantize(v, step, key, None if key is None else np.flatnonzero(cell.support))
+    # Judged on the stored integers, which are the same when a cell is read and written again.
+    if np.spacing(np.float32((np.abs(v).max() + 0.5) * step)) > step / 4:
+        raise ValueError(f"{cell.id!r}: step {step:g} of {name} is finer than float32 can hold; store it exactly")
     return v.astype("i4")
 
 
@@ -215,6 +218,15 @@ class Part:
     @property
     def feature_names(self):
         return [n.decode() for n in self.h["features/names"][...]] if "features" in self.h else []
+
+    @_guarded
+    def check(self):
+        """Read every stored value once, so that HDF5 compares each block with its checksum."""
+        def visit(_, d):
+            if isinstance(d, h5py.Dataset):
+                for a in range(0, len(d), n := max(1, d.chunks[0] if d.chunks else len(d))):
+                    d[a:a + n]
+        self.h.visititems(visit)
 
     @_guarded
     def features(self):
