@@ -7,15 +7,14 @@ import shutil
 import tempfile
 import tomllib
 import zipfile
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-import numpy as np
-
 from .capsule import STEPS, is_capsule, read_capsule
-from .model import SETTINGS, compact
+from .model import SETTINGS, check_cell, compact
 from .store import Master, Part, verify_cell, write_part
 from .table import read_table
 
@@ -31,6 +30,10 @@ def load_config(path):
     if unknown:
         raise ValueError(f"{path.name}: unknown settings {sorted(unknown)}")
     paths = {k: (path.parent / v if v else None) for k, v in {**DEFAULTS, **c.get("paths", {})}.items()}
+    if paths["compact"]:
+        a, b = (paths[k].resolve() for k in ("master", "compact"))
+        if a == b or a in b.parents or b in a.parents:
+            raise ValueError("the master and compact folders must be separate")
     run = {"cells_per_file": 2000, "workers": 1, "exact": False, "margin": 3, "dither": True, **c.get("run", {}), "steps": c.get("steps", {})}
     if any(not s > 0 for s in run["steps"].values()):
         raise ValueError("steps must be positive")
@@ -82,6 +85,9 @@ def _opened(path):
             p = PurePosixPath(i.filename)
             if p.is_absolute() or ".." in p.parts or "\\" in i.filename or ":" in i.filename or (i.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f"unsafe path in zip: {i.filename}")
+        size, free = sum(i.file_size for i in z.infolist()), shutil.disk_usage(tmp).free
+        if size > 0.9 * free:
+            raise ValueError(f"unpacks to {size / 1e9:.1f} GB, more than the {free / 1e9:.1f} GB free in the temporary folder")
         z.extractall(tmp)
         found = [f.parent.parent for f in sorted(Path(tmp).rglob(SETTINGS)) if "__MACOSX" not in f.parts]
         if not found:
@@ -97,12 +103,7 @@ def load(path, run, table):
         with _opened(path) as folders:
             cells = [read_capsule(f, run["exact"], run["steps"], run["dither"]) for f in folders]
     for c in cells:
-        for name, image in c.images.items():
-            v = image[c.support]
-            if v.dtype.kind == "f" and not np.isfinite(v).all():
-                raise ValueError(f"{c.id}: non-finite value in {name}")
-            if (s := c.steps.get(name)) and np.abs(v).max(initial=0) / s >= 2**31 - 1:
-                raise ValueError(f"{c.id}: {name} is too large for step {s}")
+        check_cell(c)
     ids = [c.id for c in cells]
     if len(set(ids)) != len(ids):
         raise ValueError("the same cell appears twice in this input")
@@ -189,6 +190,51 @@ def _lock(folder):
         yield
 
 
+class _Here(Executor):
+    """One worker needs no other process, so scripts and notebooks work without a main guard."""
+
+    def submit(self, f, *args):
+        future = Future()
+        try:
+            future.set_result(f(*args))
+        except Exception as e:
+            future.set_exception(e)
+        return future
+
+
+def read_ledger(path):
+    """Entries, plus the length of the readable part. Only the last line can be cut, by a crash or a full disk."""
+    entries, good = [], 0
+    data = path.read_bytes() if path.exists() else b""
+    for n, line in enumerate(lines := data.splitlines(keepends=True), 1):
+        try:
+            if not line.endswith(b"\n"):
+                raise ValueError
+            entries.append(json.loads(line))
+        except ValueError:
+            if n < len(lines):
+                raise ValueError(f"{path.name}: line {n} is damaged; restore the file from a backup") from None
+            break
+        good += len(line)
+    return entries, good, len(data)
+
+
+def check_space(folder, batch, prints):
+    """Stop early: HDF5 can end the whole program when a disk fills up during a write."""
+    need = sum(prints[p][1] if p.suffix.lower() == ".zip" else prints[p][1] / 8 for p in batch)
+    free = shutil.disk_usage(folder).free
+    if need > free:
+        raise OSError(f"not enough disk space in {folder}: {free / 1e6:.0f} MB free, about {need / 1e6:.0f} MB needed; use a smaller cells_per_file or free some space")
+
+
+def compact_ok(path, ids):
+    try:
+        with Part(path) as p:
+            return p.profile == "compact" and p.ids == ids
+    except (OSError, ValueError):
+        return False
+
+
 def run_pipeline(config, log=print):
     """Process everything new. Returns {"collapsed", "rejected", "skipped"} counts."""
     from . import __version__
@@ -212,7 +258,10 @@ def run_pipeline(config, log=print):
             os.fsync(h.fileno())
 
     with _lock(paths["master"]):
-        ledger = [json.loads(x) for x in paths["ledger"].read_text().splitlines()] if paths["ledger"].exists() else []
+        ledger, good, size = read_ledger(paths["ledger"])
+        if good < size:
+            os.truncate(paths["ledger"], good)
+            log(f"removed an incomplete last line from {paths['ledger'].name}")
         # The master files are the truth; the ledger is their history. Repair what an interrupted run left out.
         with Master(paths["master"]) as m:
             known = {c: (p.cells["source_sha256"][i].decode(), p.path.name) for p in m.parts for i, c in enumerate(p.ids)}
@@ -222,7 +271,8 @@ def run_pipeline(config, log=print):
             if lost:
                 record(lost)
             for p in m.parts:
-                if paths["compact"] and not (paths["compact"] / p.path.name).exists():
+                if paths["compact"] and not compact_ok(paths["compact"] / p.path.name, p.ids):
+                    (paths["compact"] / p.path.name).unlink(missing_ok=True)
                     write_part(paths["compact"] / p.path.name, (compact(p.read(i), run["margin"]) for i in p.ids), profile="compact")
         done = {(e["input"], tuple(e["fingerprint"])) for e in ledger if e["event"] in ("collapsed", "repeated")
                 and (e["event"] == "repeated" or e["cell"] in known)}
@@ -239,15 +289,27 @@ def run_pipeline(config, log=print):
             shutil.rmtree(old)
         staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths["master"]))
         try:
-            with ProcessPoolExecutor(run["workers"]) as pool:
+            with (ProcessPoolExecutor(run["workers"]) if run["workers"] > 1 else _Here()) as pool:
                 active = {}
                 while queue or active:
                     while queue and len(active) < run["workers"]:
                         batch, exclude = queue.pop()
+                        check_space(paths["master"], batch, prints)
                         active[pool.submit(_build, batch, staging, run, table, exclude, bool(paths["compact"]))] = batch, exclude
                     for f in wait(active, return_when=FIRST_COMPLETED).done:
                         batch, exclude = active.pop(f)
-                        files, rejected, repeated = f.result()
+                        try:
+                            files, rejected, repeated = f.result()
+                        except BrokenProcessPool:
+                            raise RuntimeError("a worker process was stopped, perhaps for lack of memory; try fewer workers") from None
+                        except (OSError, MemoryError):
+                            raise  # the computer's problem, not an input's
+                        except Exception as e:
+                            if len(batch) > 1:  # find the input responsible, so that it cannot hold up the others
+                                half = len(batch) // 2
+                                queue += [(batch[:half], exclude), (batch[half:], exclude)]
+                                continue
+                            files, rejected, repeated = [], [(batch[0], f"{type(e).__name__}: {e}")], []
                         clash = {r["cell"]: known[r["cell"]][0] for _, _, rs in files for r in rs if r["cell"] in known}
                         if clash:  # some of these cells are already stored: redo the batch without them
                             queue.append((batch, {**exclude, **clash}))
@@ -305,13 +367,24 @@ def audit(config, log=print):
     """Check every master file against the hash in the ledger. Returns the number of problems."""
     paths, _, _ = load_config(config)
     expected = {}
-    for x in paths["ledger"].read_text().splitlines() if paths["ledger"].exists() else []:
-        e = json.loads(x)
+    entries, good, size = read_ledger(paths["ledger"])
+    for e in entries:
         if "file" in e:
             expected[e["file"]] = e["file_sha256"]
     present = {p.name for p in paths["master"].glob("*.h5")}
     bad = [f"{f}: missing" for f in sorted(set(expected) - present)] + [f"{f}: not in the ledger" for f in sorted(present - set(expected))]
     bad += [f"{f}: content changed" for f in sorted(present & set(expected)) if sha256(paths["master"] / f) != expected[f]]
+    if good < size:
+        bad.append(f"{paths['ledger'].name}: the last line is incomplete; the next run repairs it")
+    if paths["compact"]:
+        for f in sorted(present):
+            try:
+                with Part(paths["master"] / f) as p:
+                    ids = p.ids
+            except ValueError:
+                continue  # already reported above
+            if not compact_ok(paths["compact"] / f, ids):
+                bad.append(f"{f}: the compact copy is missing or damaged; the next run rebuilds it")
     for b in bad:
         log("PROBLEM " + b)
     log(f"{len(present)} files checked, {len(bad)} problems")

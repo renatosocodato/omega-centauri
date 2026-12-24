@@ -54,6 +54,8 @@ def _open(path):
 
 
 def extract(source, cell_id, out, table):
+    if Path(cell_id).name != cell_id or cell_id in (".", ".."):
+        raise ValueError(f"unsafe cell id: {cell_id!r}")
     out = Path(out) / cell_id
     out.mkdir(parents=True, exist_ok=False)
     with _open(source) as s:
@@ -69,6 +71,8 @@ def extract(source, cell_id, out, table):
         target.write_bytes(data)
     if table:
         z, y, x = np.nonzero(cell.support)
+        if SETTINGS not in cell.documents:  # a plain table gets its own coordinates back; capsules use crop coordinates
+            z, y, x = (v + o for v, o in zip((z, y, x), cell.origin_zyx))
         cols = {"x": x, "y": y, "z": z, **{k: v[cell.support] for k, v in images.items()}}
         import pandas as pd
         pd.DataFrame(cols).to_csv(out / "voxels.csv", index=False, float_format="%.9g")
@@ -125,7 +129,7 @@ def main(argv=None):
                 parts = s.parts if isinstance(s, Master) else [s]
                 for p in parts:
                     size = p.path.stat().st_size
-                    print(f"{p.path.name}  {p.h.attrs['profile']}  {len(p.ids)} cells  {size / 1e6:.2f} MB  {size / len(p.ids) / 1e6:.2f} MB per cell"
+                    print(f"{p.path.name}  {p.profile}  {len(p.ids)} cells  {size / 1e6:.2f} MB  {size / len(p.ids) / 1e6:.2f} MB per cell"
                           f"  images: {', '.join(p.image_names)}  features: {len(p.feature_names)}")
     except (OSError, ValueError, KeyError, RuntimeError) as e:
         print(f"omegacen: {e}", file=sys.stderr)

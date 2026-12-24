@@ -2,6 +2,11 @@ name: release
 # Started by hand. PyPI trusts this workflow directly, so no token is stored.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to PyPI (leave off to rehearse everything else)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -20,6 +25,7 @@ jobs:
           path: dist/
   publish:
     needs: build
+    if: inputs.publish
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

@@ -161,7 +161,7 @@ class Sources(Base):
                 list(oc.read_table(self.tmp / "b.csv", dtype="uint16"))
 
 
-class Pipeline(Base):
+class PipelineBase(Base):
     def setUp(self):
         super().setUp()
         self.config = self.tmp / "omegacen.toml"
@@ -187,6 +187,8 @@ class Pipeline(Base):
         self.assertIn(old, text)
         self.config.write_text(text.replace(old, new))
 
+
+class Pipeline(PipelineBase):
     def test_new_cells_only_and_lineage(self):
         self.zip(make_capsule(self.tmp / "z1", 1), "one.zip")
         make_capsule(self.inbox / "two", 2, 2, csv_only=True)  # no raw channels: goes to its own file
@@ -346,7 +348,9 @@ class Pipeline(Base):
         (self.inbox / "t.csv").write_text("cell,x,y,z,I\nA,5,1,0,7\nA,6,1,0,9\nB,0,0,0,3\n")
         self.assertEqual(self.run_it()["collapsed"], 2)
         self.assertEqual(main(["extract", str(self.tmp / "packs/master"), "t_A", str(self.tmp / "out"), "--csv"]), 0)
-        self.assertEqual((self.tmp / "out/t_A/voxels.csv").read_text().split(), ["x,y,z,I", "0,0,0,7", "1,0,0,9"])
+        self.assertEqual((self.tmp / "out/t_A/voxels.csv").read_text().split(), ["x,y,z,I", "5,1,0,7", "6,1,0,9"])
+        self.assertEqual(main(["certify", str(self.tmp / "packs/master"), "I"]), 0)
+        self.assertEqual(main(["certify", str(self.tmp / "packs/master"), "I", "--region", "nucleus"]), 2)
 
 
 if __name__ == "__main__":

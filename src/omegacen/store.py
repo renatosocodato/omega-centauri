@@ -1,7 +1,9 @@
 """Write, read and verify Omega Centauri files. The layout is described in FORMAT.md."""
+import functools
 import hashlib
 import os
 import tempfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,7 +11,7 @@ import h5py
 import numpy as np
 
 from .dither import quantize, restore
-from .model import Cell
+from .model import Cell, check_cell
 
 FORMAT, FORMAT_VERSION = "omegacen", 2  # version 1 had no dither; both are read
 CHUNK = 65536
@@ -35,14 +37,10 @@ class _Column:
 def _encode(cell, name):
     image, step = cell.images[name], cell.steps.get(name)
     v = image[cell.support]
-    if v.dtype.kind == "f" and not np.isfinite(v).all():
-        raise ValueError(f"{cell.id}: non-finite value in {name}")
     if not step:
         return v
     key = cell.keys.get(name)
     v = quantize(v, step, key, None if key is None else np.flatnonzero(cell.support))
-    if np.abs(v).max(initial=0) >= 2**31:
-        raise ValueError(f"{cell.id}: {name} is too large for step {step}")
     return v.astype("i4")
 
 
@@ -57,13 +55,17 @@ def write_part(path, cells, profile="master"):
     os.close(fd)
     rows, columns, blobs, links, feature_index, table, seen = [], {}, {}, [], {}, None, set()
     try:
-        with h5py.File(tmp, "w", libver=("earliest", "v110")) as h:
-            h.attrs.update(format=FORMAT, format_version=FORMAT_VERSION, profile=profile, software="omegacen " + __version__,
-                           created_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        # The v110 layout puts a checksum on every attribute and index; FILTERS put one on every block of values.
+        with h5py.File(tmp, "w", libver=("v110", "v110")) as h:
+            about = dict(format=FORMAT, profile=profile, software="omegacen " + __version__,
+                         created_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            # Fixed-length text sits in the checksummed header; ordinary Python text would not.
+            h.attrs.update({k: np.bytes_(v) for k, v in about.items()}, format_version=FORMAT_VERSION)
             groups = {k: h.create_group(k) for k in ("images", "masks", "documents")}
             store = groups["documents"].create_dataset("bytes", (0,), "u1", maxshape=(None,), chunks=(CHUNK,), **FILTERS)
 
             for i, cell in enumerate(cells):
+                check_cell(cell)
                 if cell.id in seen:
                     raise ValueError(f"repeated cell {cell.id}")
                 seen.add(cell.id)
@@ -136,15 +138,59 @@ def write_part(path, cells, profile="master"):
     return path
 
 
+def _guarded(f):
+    """Whatever a damaged file makes HDF5 or NumPy raise, say that the file is damaged."""
+    @functools.wraps(f)
+    def run(self, *args, **options):
+        if self._closed:
+            raise ValueError(f"{self.path} is closed")
+        try:
+            return f(self, *args, **options)
+        except MemoryError:
+            raise
+        except Exception as e:
+            raise ValueError(f"{self.path}: damaged ({type(e).__name__}: {e})") from e
+    return run
+
+
 class Part:
-    """One Omega Centauri file."""
+    """One Omega Centauri file. At most MAX_OPEN files stay open; others reopen when needed."""
+
+    MAX_OPEN = 32
+    _open = OrderedDict()
 
     def __init__(self, path):
-        self.path = Path(path)
-        self.h = h5py.File(path, "r")
-        if self.h.attrs.get("format") != FORMAT or self.h.attrs.get("format_version") not in (1, FORMAT_VERSION):
-            self.h.close()
-            raise ValueError(f"{path}: not an Omega Centauri file of version {FORMAT_VERSION} or earlier")
+        self.path, self._h, self._closed = Path(path), None, False
+        try:
+            self._load()
+        except Exception as e:  # a damaged file can fail in many ways
+            self.close()
+            if isinstance(e, FileNotFoundError):
+                raise
+            raise ValueError(f"{path}: damaged, or not an Omega Centauri file ({e})") from None
+
+    @property
+    def h(self):
+        if self._closed:
+            raise ValueError(f"{self.path} is closed")
+        if self._h is None:
+            self._h = h5py.File(self.path, "r")
+        Part._open[id(self)] = self
+        Part._open.move_to_end(id(self))
+        while len(Part._open) > self.MAX_OPEN:
+            Part._open.popitem(last=False)[1]._release()
+        return self._h
+
+    def _release(self):
+        if self._h is not None:
+            self._h.close()
+            self._h = None
+
+    def _load(self):
+        text = {k: v.decode() if isinstance(v, bytes) else str(v) for k, v in self.h.attrs.items()}  # version 1 had plain text
+        self.profile = text.get("profile")
+        if text.get("format") != FORMAT or self.profile not in ("master", "compact") or self.h.attrs.get("format_version") not in (1, FORMAT_VERSION):
+            raise ValueError(f"{self.path}: not an Omega Centauri file of version {FORMAT_VERSION} or earlier")
         self.cells = {k: v[...] for k, v in self.h["cells"].items()}
         self.ids = [i.decode() for i in self.cells["id"]]
         self._row = {c: i for i, c in enumerate(self.ids)}
@@ -158,7 +204,9 @@ class Part:
         self.close()
 
     def close(self):
-        self.h.close()
+        Part._open.pop(id(self), None)
+        self._release()
+        self._closed = True
 
     @property
     def image_names(self):
@@ -168,6 +216,7 @@ class Part:
     def feature_names(self):
         return [n.decode() for n in self.h["features/names"][...]] if "features" in self.h else []
 
+    @_guarded
     def features(self):
         """All cells at once: array of shape (cells, features)."""
         return self.h["features/values"][...] if "features" in self.h else np.empty((len(self.ids), 0), "f4")
@@ -177,12 +226,16 @@ class Part:
         return np.unpackbits(self.h["masks"][name]["values"][a:a + (n + 7) // 8], count=n).astype(bool).reshape(shape)
 
     def documents(self, cell_id):
+        return self._documents(self._row[cell_id])
+
+    @_guarded
+    def _documents(self, i):
         if "link_cell" not in self.h["documents"]:
             return {}
         if self._docs is None:
             self._docs = {k: v[...] for k, v in self.h["documents"].items() if k != "bytes"}
         d, out = self._docs, {}
-        for k in np.flatnonzero(d["link_cell"] == self._row[cell_id]):
+        for k in np.flatnonzero(d["link_cell"] == i):
             a, n = (int(d[c][d["link_document"][k]]) for c in ("start", "count"))
             out[d["link_name"][k].decode()] = self.h["documents/bytes"][a:a + n].tobytes()
         return out
@@ -190,6 +243,13 @@ class Part:
     def read(self, cell_id, images=None, documents=True):
         """Return a Cell. Pass `images` to load only some of them."""
         i = self._row[cell_id]
+        for name in images or ():
+            if ("images", name) not in self._start:
+                raise KeyError(f"no channel {name!r}; there are {', '.join(self.image_names)}")
+        return self._read(cell_id, i, images, documents)
+
+    @_guarded
+    def _read(self, cell_id, i, images, documents):
         shape = tuple(int(n) for n in self.cells["shape_zyx"][i])
         masks = {n: self._mask(n, i, shape) for g, n in self._start if g == "masks" and self._start[g, n][i] >= 0}
         support, out, steps, keys = masks.pop("support"), {}, {}, {}
@@ -220,6 +280,8 @@ class Master:
     """A folder of Omega Centauri files read as one dataset."""
 
     def __init__(self, folder):
+        if not Path(folder).is_dir():
+            raise FileNotFoundError(f"no such folder: {folder}")
         self.parts = [Part(p) for p in sorted(Path(folder).glob("*.h5"))]
         self._where = {}
         for part in self.parts:

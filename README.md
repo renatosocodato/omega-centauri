@@ -106,13 +106,13 @@ omegacen extract packs/master CELL_ID out/ --csv    # one long table
 
 ## Plain tables
 
-With a `[table]` section in `omegacen.toml`, any CSV with one row per voxel is accepted, with one cell per file or many cells told apart by `key` columns. Values are kept exactly in the `dtype` you declare; values that do not fit are refused, as are repeated voxels and columns that would be lost. Coordinates must be voxel indices. Each CSV is read into memory whole.
+With a `[table]` section in `omegacen.toml`, any CSV with one row per voxel is accepted, with one cell per file or many cells told apart by `key` columns. Values are kept exactly in the `dtype` you declare; values that do not fit are refused, as are repeated voxels and columns that would be lost. Coordinates must be voxel indices. Each CSV is read into memory whole. Certificates then cover all stored voxels, since a plain table has no masks.
 
 ## Limits
 
-- Version 0.2; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
+- Version 0.3; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
 - Capsule calibration must use the `multiplicative` method.
-- Tested on macOS; the run lock does not work on Windows.
+- Tested on Linux, macOS and Windows. On Windows nothing prevents two runs at once in the same folder.
 - The background in compact files is limited to a 3-pixel margin.
 
 ## Related work

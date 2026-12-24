@@ -25,14 +25,28 @@ class Interval:
         return (self.high - self.low) / 2
 
 
+def _check_delta(delta, zero=True):
+    if not (0 <= delta < 1) or (delta == 0 and not zero):
+        raise ValueError("delta must be " + ("at least 0" if zero else "above 0") + " and below 1")
+
+
 def _channel(cell, name, region):
     """Stored values in float64, half the rounding step, and whether the error is dithered (or absent)."""
-    mask = cell.support if region is None else cell.masks[region]
+    if region is None or (region == "cell" and not cell.masks):  # a plain table has no masks: use every stored voxel
+        mask = cell.support
+    elif region in cell.masks:
+        mask = cell.masks[region]
+    else:
+        raise ValueError(f"{cell.id}: no region {region!r}; there are {', '.join(cell.masks) or 'none'}")
     if not mask.any():
         raise ValueError(f"{cell.id}: the region is empty")
     if (mask & ~cell.support).any():
         raise ValueError(f"{cell.id}: part of the region is not stored")
+    if name not in cell.images:
+        raise ValueError(f"{cell.id}: no channel {name!r}; there are {', '.join(cell.images)}")
     v, step, key = cell.images[name][mask].astype("f8"), cell.steps.get(name), cell.keys.get(name)
+    if not np.isfinite(v).all():
+        raise ValueError(f"{cell.id}: non-finite value in {name}")
     if not step:
         return v, 0.0, True
     at = np.flatnonzero(mask)
@@ -66,6 +80,7 @@ def _stored(terms):
 
 def mean(cell, expression, region="cell", delta=1e-6):
     """Mean of a channel, or of the voxelwise ratio of two channels, over a region."""
+    _check_delta(delta)
     terms = _terms(cell, expression, region)
     lo, hi = _range(terms, cell)
     stored = _stored(terms)
@@ -117,6 +132,7 @@ def fraction_above(cell, expression, threshold, region="cell"):
 
 def correlation(cell, first, second, region="cell", delta=1e-6):
     """Pearson correlation of two channels, corrected for the known variance that dither adds."""
+    _check_delta(delta, zero=False)
     (x, hx, okx), (y, hy, oky) = (_channel(cell, n, region) for n in (first, second))
     if first == second or not (okx and oky):
         raise ValueError("correlation needs two different channels, each stored exactly or with dither")
@@ -140,7 +156,7 @@ def correlation(cell, first, second, region="cell", delta=1e-6):
     c = (x * y).mean()
     t = _tail(hy**2 / 3 * ((np.abs(x) + mx) ** 2).sum(), part) / n + _tail(hx**2 / 3 * (by * by).sum(), part) / n + mx * my
     if min(lx, ly) <= 0:
-        return Interval(float(np.clip(c / np.sqrt(sx * sy), -1, 1)) if min(sx, sy) > 0 else float("nan"), -1.0, 1.0)
+        return Interval(float("nan"), -1.0, 1.0)  # a channel that may be constant has no settled correlation
     corners = [k / np.sqrt(v) for k in (c - t, c + t) for v in (lx * ly, ux * uy)]
     return Interval(float(np.clip(c / np.sqrt(sx * sy), -1, 1)), float(max(min(corners), -1)), float(min(max(corners), 1)), delta)
 
@@ -154,6 +170,8 @@ def compare(first, second):
     if not len(first) or not len(second):
         raise ValueError("both groups need at least one cell")
     a, b = (np.array([(i.estimate, i.low, i.high) for i in g]) for g in (first, second))
+    if not np.isfinite(np.r_[a, b]).all():
+        raise ValueError("every interval must be finite")
     delta = min(1.0, sum(i.delta for g in (first, second) for i in g))
 
     def cliff(p, q):
@@ -173,6 +191,8 @@ def redither(cell, steps):
     at = np.flatnonzero(cell.support)
     images, keys = dict(cell.images), dict(cell.keys)
     for name, step in steps.items():
+        if not (np.isfinite(step) and step > 0):
+            raise ValueError(f"the step of {name} must be positive")
         if cell.steps.get(name):
             raise ValueError(f"{cell.id}: {name} is already rounded; start from exact images")
         keys[name] = key_for(cell.id, cell.source_sha256, name)
@@ -189,6 +209,8 @@ def plan_steps(cells, tolerances, region="cell", delta=1e-6, ladder=tuple(2.0**k
     features need their own check. Among allowed pairs of steps, the one that saves most bits per voxel is chosen.
     """
     cells, best = list(cells), {}
+    if not cells or not tolerances:
+        raise ValueError("give at least one pilot cell and one tolerance")
 
     def allowed(expression, tolerance, steps):
         for c in cells:

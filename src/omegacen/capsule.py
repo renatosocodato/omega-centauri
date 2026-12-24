@@ -29,6 +29,8 @@ def is_capsule(folder):
 def file_hashes(folder):
     out = {}
     for f in sorted(Path(folder).rglob("*")):
+        if f.is_symlink():
+            raise ValueError(f"links are not accepted: {f.relative_to(folder)}")
         if f.is_file() and f.name != ".DS_Store":
             with f.open("rb") as h:
                 out[f.relative_to(folder).as_posix()] = hashlib.file_digest(h, "sha256").hexdigest()
@@ -71,6 +73,13 @@ def _grid(path, shape, channels=None):
     return out.reshape(full)
 
 
+def _mask(path):
+    a = np.load(path)
+    if a.dtype.kind not in "biuf" or (a.dtype.kind == "f" and not np.isfinite(a).all()) or not (a > 0).any():
+        raise ValueError(f"{path.name}: a mask must hold ordinary numbers and at least one voxel")
+    return a > 0
+
+
 def read_capsule(folder, exact=False, steps=None, dither=True):
     folder = Path(folder)
     hashes = file_hashes(folder)
@@ -79,6 +88,10 @@ def read_capsule(folder, exact=False, steps=None, dither=True):
     meta = settings["cell"]
     n_channels, *shape = meta["crop_shape_czyx"]
     role = {k: v - 1 for k, v in meta["channel_roles_1based"].items()}
+    if sorted(role.values()) != sorted(set(role.values()) & set(range(n_channels))):
+        raise ValueError(f"channel roles must be different numbers from 1 to {n_channels}")
+    if any(k.startswith("raw_") for k in role):
+        raise ValueError("a channel role cannot start with raw_")
 
     npy = folder / "images/processed_cell_crop_czyx.npy"
     if npy.is_file():
@@ -93,7 +106,7 @@ def read_capsule(folder, exact=False, steps=None, dither=True):
         raw = np.load(raw)
         images.update({"raw_" + k: raw[c] for k, c in role.items()})
 
-    masks = {k: np.load(folder / f) > 0 for k, f in MASKS.items() if (folder / f).is_file()}
+    masks = {k: _mask(folder / f) for k, f in MASKS.items() if (folder / f).is_file()}
     if "texture" not in masks and (folder / RATIO_CSV).is_file():
         masks["texture"] = _grid(folder / RATIO_CSV, shape) != 0
     for name, a in {**images, **masks}.items():
@@ -105,7 +118,10 @@ def read_capsule(folder, exact=False, steps=None, dither=True):
         prefix = "" if f.name == "all_measurements.csv" else f.name.removesuffix("_measurements.csv") + "/"
         if f.is_file():
             with f.open(newline="") as h:
-                features.update({prefix + r["feature"]: float(r["value"]) for r in csv.DictReader(h)})
+                for r in csv.DictReader(h):
+                    if prefix + r["feature"] in features:
+                        raise ValueError(f"{f.name}: repeated feature {r['feature']}")
+                    features[prefix + r["feature"]] = float(r["value"])
 
     # Shell masks are recomputed on reading; refuse a capsule where that would not give the same voxels.
     shells = folder / "images/shell_masks_zyx.npz"
