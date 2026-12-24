@@ -348,7 +348,9 @@ class Pipeline(PipelineBase):
         (self.inbox / "t.csv").write_text("cell,x,y,z,I\nA,5,1,0,7\nA,6,1,0,9\nB,0,0,0,3\n")
         self.assertEqual(self.run_it()["collapsed"], 2)
         self.assertEqual(main(["extract", str(self.tmp / "packs/master"), "t_A", str(self.tmp / "out"), "--csv"]), 0)
-        self.assertEqual((self.tmp / "out/t_A/voxels.csv").read_text().split(), ["x,y,z,I", "0,0,0,7", "1,0,0,9"])
+        self.assertEqual((self.tmp / "out/t_A/voxels.csv").read_text().split(), ["x,y,z,I", "5,1,0,7", "6,1,0,9"])
+        self.assertEqual(main(["certify", str(self.tmp / "packs/master"), "I"]), 0)
+        self.assertEqual(main(["certify", str(self.tmp / "packs/master"), "I", "--region", "nucleus"]), 2)
 
 
 if __name__ == "__main__":

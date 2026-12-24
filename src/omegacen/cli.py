@@ -71,6 +71,8 @@ def extract(source, cell_id, out, table):
         target.write_bytes(data)
     if table:
         z, y, x = np.nonzero(cell.support)
+        if SETTINGS not in cell.documents:  # a plain table gets its own coordinates back; capsules use crop coordinates
+            z, y, x = (v + o for v, o in zip((z, y, x), cell.origin_zyx))
         cols = {"x": x, "y": y, "z": z, **{k: v[cell.support] for k, v in images.items()}}
         import pandas as pd
         pd.DataFrame(cols).to_csv(out / "voxels.csv", index=False, float_format="%.9g")

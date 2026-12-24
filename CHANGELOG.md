@@ -12,6 +12,7 @@ Hardened after deliberate attempts to break it. Each case is now a test in `test
 - A lineage file cut short by a crash blocked every later run. It is now repaired.
 - An unforeseen error in one input stopped all others. Only that input is now rejected.
 - Damaged compact copies are found by `audit` and rebuilt by `run`; a run stops early when the disk is nearly full.
+- `extract --csv` gives a plain table its original coordinates back, and `certify` works on plain tables.
 - With one worker, scripts and notebooks no longer need a main guard.
 
 ## 0.2.0 (2026-12-24)

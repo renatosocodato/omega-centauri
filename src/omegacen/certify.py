@@ -32,7 +32,12 @@ def _check_delta(delta, zero=True):
 
 def _channel(cell, name, region):
     """Stored values in float64, half the rounding step, and whether the error is dithered (or absent)."""
-    mask = cell.support if region is None else cell.masks[region]
+    if region is None or (region == "cell" and not cell.masks):  # a plain table has no masks: use every stored voxel
+        mask = cell.support
+    elif region in cell.masks:
+        mask = cell.masks[region]
+    else:
+        raise ValueError(f"{cell.id}: no region {region!r}; there are {', '.join(cell.masks) or 'none'}")
     if not mask.any():
         raise ValueError(f"{cell.id}: the region is empty")
     if (mask & ~cell.support).any():
