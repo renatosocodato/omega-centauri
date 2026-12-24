@@ -42,7 +42,8 @@ def _encode(cell, name):
     key = cell.keys.get(name)
     v = quantize(v, step, key, None if key is None else np.flatnonzero(cell.support))
     # Judged on the stored integers, which are the same when a cell is read and written again.
-    if np.spacing(np.float32((np.abs(v).max() + 0.5) * step)) > step / 4:
+    top = (np.abs(v).max() + 0.5) * step
+    if not (top <= np.finfo("f4").max and np.spacing(np.float32(top)) <= step / 4):
         raise ValueError(f"{cell.id!r}: step {step:g} of {name} is finer than float32 can hold; store it exactly")
     return v.astype("i4")
 

@@ -1,6 +1,7 @@
 """Turn whatever arrives in the incoming folder into verified master files, and keep the lineage."""
 import csv
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -206,7 +207,7 @@ def read_ledger(path):
     """Entries, plus the length of the readable part. Only the last line can be cut, by a crash or a full disk."""
     entries, good = [], 0
     data = path.read_bytes() if path.exists() else b""
-    for n, line in enumerate(data.splitlines(keepends=True), 1):
+    for n, line in enumerate(io.BytesIO(data), 1):
         if not line.endswith(b"\n"):
             break  # only a line without its end can be a half-written one
         try:

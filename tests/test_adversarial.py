@@ -18,7 +18,7 @@ import omegacen as oc
 from omegacen import certify as ct
 from omegacen.cli import main
 from omegacen.model import SETTINGS
-from omegacen.pipeline import audit, run_pipeline
+from omegacen.pipeline import audit, read_ledger, run_pipeline
 from test_omegacen import Base, PipelineBase, make_capsule
 
 
@@ -255,6 +255,21 @@ class CompactCopy(Base):
                     back = p.read("c")
                 self.assertEqual(oc.verify_cell(c, back), [])
                 oc.write_part(self.tmp / f"{key}{n}c.h5", [oc.compact(back)], profile="compact")
+
+
+class Limits(Base):
+    def test_values_beyond_float32(self):
+        one = np.ones((1, 2, 2), bool)
+        with self.assertRaises(ValueError):
+            oc.write_part(self.tmp / "x.h5", [oc.Cell("c", {"a": np.full(one.shape, 1e40)}, one, steps={"a": 1e33})])
+
+    def test_only_the_last_line_of_the_lineage_can_be_incomplete(self):
+        f = self.tmp / "l.jsonl"
+        f.write_bytes(b'{"a": 1}\n{"b"\r{"c": 3}\n{"d": 4}\n')
+        with self.assertRaisesRegex(ValueError, "line 2 is damaged"):
+            read_ledger(f)
+        f.write_bytes(b'{"a": 1}\r\n{"b": 2}\n{"c"\r')
+        self.assertEqual(read_ledger(f), ([{"a": 1}, {"b": 2}], 19, 24))
 
 
 class Scale(Base):
