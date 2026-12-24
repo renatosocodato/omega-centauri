@@ -94,6 +94,22 @@ class Upgrade(PipelineBase):
         self.assertEqual(audit(self.config, lambda _: None), 0)
         self.assertTrue((self.tmp / "packs/master/retired" / old).is_file())
 
+    def test_a_crash_before_the_old_file_left_is_repaired_by_run(self):
+        make_capsule(self.inbox / "a", 1, 1)
+        self.old_run()
+        before = self.names()
+
+        def crash(src, dst):
+            raise KeyboardInterrupt
+        with mock.patch("omegacen.pipeline.os.replace", crash), self.assertRaises(KeyboardInterrupt):
+            self.upgrade()
+        self.assertEqual(self.names(), before)
+        self.assertEqual(audit(self.config, lambda _: None), 1)  # retired in the lineage, yet still in the master
+        self.assertEqual(self.run_it()["collapsed"], 0)
+        self.assertEqual(audit(self.config, lambda _: None), 0)
+        self.assertEqual(self.upgrade(), {"upgraded": 1, "kept": 0})
+        self.assertEqual(audit(self.config, lambda _: None), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -271,7 +271,12 @@ def run_pipeline(config, log=print):
         # The master files are the truth; the ledger is their history. Repair what an interrupted run left out.
         with Master(paths["master"]) as m:
             known = {c: (p.cells["source_sha256"][i].decode(), p.path.name) for p in m.parts for i, c in enumerate(p.ids)}
-            logged = {(e.get("cell"), e.get("file")) for e in ledger}
+            logged = set()
+            for e in ledger:  # a file retired by `upgrade` and still here was interrupted mid-way: record it again
+                if e.get("event") == "retired":
+                    logged = {x for x in logged if x[1] != e["file"]}
+                else:
+                    logged.add((e.get("cell"), e.get("file")))
             lost = [dict(event="recovered", cell=c, source_sha256=s, file=f, file_sha256=sha256(paths["master"] / f))
                     for c, (s, f) in known.items() if (c, f) not in logged]
             if lost:
