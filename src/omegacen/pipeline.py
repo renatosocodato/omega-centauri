@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import tomllib
@@ -14,9 +15,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+import numpy as np
+
 from .capsule import STEPS, is_capsule, read_capsule
 from .model import SETTINGS, check_cell, compact
-from .store import Master, Part, verify_cell, write_part
+from .store import FORMAT_VERSION, Master, Part, verify_cell, write_part
 from .table import read_table
 
 DEFAULTS = {"incoming": "incoming", "master": "packs/master", "compact": "packs/compact", "ledger": "registry/lineage.jsonl",
@@ -234,9 +237,17 @@ def compact_ok(path, ids):
         return False
 
 
+def _record(ledger, entries):
+    from . import __version__
+    with ledger.open("a", encoding="utf-8") as h:
+        for e in entries:
+            h.write(json.dumps({"time": now(), "software": "omegacen " + __version__, **e}, ensure_ascii=False) + "\n")
+        h.flush()
+        os.fsync(h.fileno())
+
+
 def run_pipeline(config, log=print):
     """Process everything new. Returns {"collapsed", "rejected", "skipped"} counts."""
-    from . import __version__
     paths, run, table = load_config(config)
     base = Path(config).resolve().parent
     if not paths["incoming"].is_dir():
@@ -250,11 +261,7 @@ def run_pipeline(config, log=print):
         return os.path.relpath(p, base)
 
     def record(entries):
-        with paths["ledger"].open("a", encoding="utf-8") as h:
-            for e in entries:
-                h.write(json.dumps({"time": now(), "software": "omegacen " + __version__, **e}, ensure_ascii=False) + "\n")
-            h.flush()
-            os.fsync(h.fileno())
+        _record(paths["ledger"], entries)
 
     with _lock(paths["master"]):
         ledger, good, size = read_ledger(paths["ledger"])
@@ -264,7 +271,12 @@ def run_pipeline(config, log=print):
         # The master files are the truth; the ledger is their history. Repair what an interrupted run left out.
         with Master(paths["master"]) as m:
             known = {c: (p.cells["source_sha256"][i].decode(), p.path.name) for p in m.parts for i, c in enumerate(p.ids)}
-            logged = {(e.get("cell"), e.get("file")) for e in ledger}
+            logged = set()
+            for e in ledger:  # a file retired by `upgrade` and still here was interrupted mid-way: record it again
+                if e.get("event") == "retired":
+                    logged = {x for x in logged if x[1] != e["file"]}
+                else:
+                    logged.add((e.get("cell"), e.get("file")))
             lost = [dict(event="recovered", cell=c, source_sha256=s, file=f, file_sha256=sha256(paths["master"] / f))
                     for c, (s, f) in known.items() if (c, f) not in logged]
             if lost:
@@ -362,13 +374,106 @@ def write_catalog(paths, log=print):
         log(f"{missing} cells have no row in {paths['annotations'].name}")
 
 
+CHECKSUMS_SINCE = (0, 3, 0)  # files written earlier have no checksum on their structure
+
+
+def outdated(part):
+    """True for a file of an earlier format version, or one written before structure checksums existed."""
+    software = part.h.attrs.get("software", b"")
+    software = software.decode() if isinstance(software, bytes) else str(software)
+    version = tuple(int(x) for x in re.findall(r"\d+", software)[:3])
+    return int(part.h.attrs["format_version"]) < FORMAT_VERSION or version < CHECKSUMS_SINCE
+
+
+def upgrade(config, log=print):
+    """Write master files of an earlier format again, from their sources. Returns {"upgraded", "kept"} file counts.
+
+    A file is replaced only if every one of its cells is found again in an unchanged source. The old file is moved
+    to `retired/` inside the master folder, never deleted, and the lineage records which file replaced which.
+    """
+    paths, run, table = load_config(config)
+    base = Path(config).resolve().parent
+    counts = {"upgraded": 0, "kept": 0}
+    with _lock(paths["master"]):
+        ledger, good, size = read_ledger(paths["ledger"])
+        if good < size:
+            raise ValueError(f"{paths['ledger'].name} has an incomplete last line; `omegacen run` repairs it")
+        with Master(paths["master"]) as m:
+            where = {c: (p.path.name, p.cells["source_sha256"][i].decode()) for p in m.parts for i, c in enumerate(p.ids)}
+            old = [p.path.name for p in m.parts if outdated(p)]
+        for stale in paths["master"].glob(".staging-*"):
+            shutil.rmtree(stale)
+        for name in old:
+            cells = {c: s for c, (f, s) in where.items() if f == name}
+            inputs = {e["cell"]: base / e["input"] for e in ledger if e.get("file") == name and e.get("cell") in cells and e.get("input")}
+            missing = [c for c in cells if c not in inputs or not inputs[c].exists()]
+            if missing:
+                counts["kept"] += 1
+                log(f"KEPT {name}: the source of {missing[0]}" + (f" and {len(missing) - 1} more" if len(missing) > 1 else "") + " is no longer there")
+                continue
+            staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=paths["master"]))
+            try:
+                sources = sorted(set(inputs.values()))
+                others = {c: s for c, (f, s) in where.items() if f != name}
+                files, rejected, _ = _build(sources, staging, run, table, others, bool(paths["compact"]))
+                got = {r["cell"]: r["source_sha256"] for _, _, records in files for r in records}
+                why = _differs(paths["master"] / name, files) if got == cells and not rejected else "its source has changed"
+                if why:
+                    counts["kept"] += 1
+                    log(f"KEPT {name}: {why}")
+                    continue
+                # The old file leaves the lineage first: a crash from here on costs nothing that `run` does not redo.
+                _record(paths["ledger"], [dict(event="retired", file=name, file_sha256=sha256(paths["master"] / name))])
+                (paths["master"] / "retired").mkdir(exist_ok=True)
+                os.replace(paths["master"] / name, paths["master"] / "retired" / name)
+                if paths["compact"]:
+                    (paths["compact"] / name).unlink(missing_ok=True)
+                for staged, small, records in files:
+                    digest = sha256(staged)
+                    final = f"part-{digest[:12]}.h5"
+                    os.replace(staged, paths["master"] / final)
+                    if small:
+                        os.replace(small, paths["compact"] / final)
+                    _record(paths["ledger"], (dict(event="upgraded", cell=r["cell"], input=os.path.relpath(r["input"], base),
+                                                   fingerprint=fingerprint(r["input"]), source_sha256=r["source_sha256"], file=final,
+                                                   file_sha256=digest, replaces=name, not_stored=r["omitted"]) for r in records))
+                    where.update({r["cell"]: (final, r["source_sha256"]) for r in records})
+                    log(f"{name} -> {final}: {len(records)} cells, verified against the source")
+                counts["upgraded"] += 1
+            finally:
+                shutil.rmtree(staging)
+        write_catalog(paths, log)
+    log(f"{counts['upgraded']} files upgraded, {counts['kept']} kept as they were")
+    return counts
+
+
+def _differs(old, files):
+    """Compare what was stored exactly (raw counts, masks) in the old file and the new ones. Returns the first difference."""
+    with Part(old) as a:
+        for staged, _, records in files:
+            with Part(staged) as b:
+                for r in records:
+                    x, y = (p.read(r["cell"], documents=False) for p in (a, b))
+                    if x.shape != y.shape or not np.array_equal(x.support, y.support):
+                        return f"{r['cell']} has another shape in the source"
+                    for k in set(x.masks) & set(y.masks):
+                        if not np.array_equal(x.masks[k], y.masks[k]):
+                            return f"mask {k} of {r['cell']} differs from the source"
+                    for k in set(x.images) & set(y.images):
+                        if not x.steps.get(k) and not y.steps.get(k) and not np.array_equal(x.images[k], y.images[k], equal_nan=True):
+                            return f"{k} of {r['cell']} differs from the source"
+    return None
+
+
 def audit(config, log=print):
     """Check every master file against the hash in the ledger. Returns the number of problems."""
     paths, _, _ = load_config(config)
     expected = {}
     entries, good, size = read_ledger(paths["ledger"])
     for e in entries:
-        if "file" in e:
+        if e.get("event") == "retired":  # replaced by `upgrade`; the old file was moved out of the master
+            expected.pop(e["file"], None)
+        elif "file" in e:
             expected[e["file"]] = e["file_sha256"]
     present = {p.name for p in paths["master"].glob("*.h5")}
     bad = [f"{f}: missing" for f in sorted(set(expected) - present)] + [f"{f}: not in the ledger" for f in sorted(present - set(expected))]

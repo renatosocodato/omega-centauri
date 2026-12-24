@@ -26,6 +26,8 @@ omegacen run
 
 `omegacen audit` compares every master file with the hash in the lineage.
 
+`omegacen upgrade` writes master files of an earlier format again, from their sources. A file is replaced only if all its cells are found in an unchanged source; the old file is moved to `retired/` inside the master folder, and the lineage records which file replaced which.
+
 ## Size
 
 Measured on one real cell of 7 × 196 × 284 voxels and 4 channels; per-cell values come from a file of 24 simulated copies with added noise. The last column extrapolates from that cell.
@@ -110,7 +112,7 @@ With a `[table]` section in `omegacen.toml`, any CSV with one row per voxel is a
 
 ## Limits
 
-- Version 0.3; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
+- Version 0.4; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
 - Capsule calibration must use the `multiplicative` method.
 - Tested on Linux, macOS and Windows. On Windows nothing prevents two runs at once in the same folder.
 - The background in compact files is limited to a 3-pixel margin.
