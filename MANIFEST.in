@@ -1,0 +1,2 @@
+include CERTIFICATES.md NOVELTY.md FORMAT.md CHANGELOG.md
+recursive-include benchmarks *.py
