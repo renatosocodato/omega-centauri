@@ -4,18 +4,21 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 import zipfile
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
+import h5py
 import numpy as np
 
 import omegacen as oc
 from omegacen import certify as ct
 from omegacen.cli import main
 from omegacen.model import SETTINGS
-from omegacen.pipeline import audit, run_pipeline
+from omegacen.pipeline import audit, read_ledger, run_pipeline
 from test_omegacen import Base, PipelineBase, make_capsule
 
 
@@ -133,6 +136,39 @@ class Hostile(PipelineBase):
         self.run_it()
         self.assertEqual(audit(self.config, lambda _: None), 0)
 
+    def test_damaged_values_in_a_compact_copy_are_found(self):
+        make_capsule(self.inbox / "a", 1)
+        self.run_it()
+        copy = next((self.tmp / "packs/compact").glob("*.h5"))
+        with h5py.File(copy) as h:
+            at = h["images/donor/values"].id.get_chunk_info(0).byte_offset
+        data = bytearray(copy.read_bytes())
+        data[at + 20] ^= 1
+        copy.write_bytes(data)
+        self.assertEqual(audit(self.config, lambda _: None), 1)
+        copy.unlink()
+        self.run_it()
+        self.assertEqual(audit(self.config, lambda _: None), 0)
+
+    def test_text_is_utf8_whatever_the_computer_prefers(self):
+        make_capsule(self.inbox / "célula", 1)
+        code = f"from omegacen.pipeline import run_pipeline; print(run_pipeline({str(self.config)!r}, lambda _: None))"
+        for expected in ("'collapsed': 1", "'skipped': 1"):
+            r = subprocess.run([sys.executable, "-X", "utf8=0", "-X", "warn_default_encoding", "-W", "error::EncodingWarning", "-c", code],
+                               capture_output=True, text=True)
+            self.assertIn(expected, r.stdout, r.stderr)
+        self.assertIn("célula", (self.tmp / "registry/lineage.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_complete_but_unreadable_last_line_is_never_removed(self):
+        make_capsule(self.inbox / "a", 1)
+        self.run_it()
+        ledger = self.tmp / "registry/lineage.jsonl"
+        ledger.write_bytes(ledger.read_bytes() + '{"input": "célula"}\n'.encode("cp1252"))
+        before = ledger.read_bytes()
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            self.run_it()
+        self.assertEqual(ledger.read_bytes(), before)
+
     def test_little_space_stops_before_writing(self):
         make_capsule(self.inbox / "a", 1)
         with mock.patch("omegacen.pipeline.shutil.disk_usage", lambda _: shutil._ntuple_diskusage(10, 10, 0)):
@@ -194,6 +230,48 @@ class RoundTrip(Base):
                     self.assertEqual(p.read(c.id).steps, c.steps)
 
 
+class CompactCopy(Base):
+    def test_rounded_raw_channel(self):
+        one = np.ones((2, 5, 5), bool)
+        c = oc.Cell("c", {"a": np.full(one.shape, 5.0), "raw_a": np.full(one.shape, 7.0)}, one, steps={"a": 1.0, "raw_a": 1.0},
+                    keys={"a": (1, 2), "raw_a": (3, 4)})
+        oc.write_part(self.tmp / "c.h5", [oc.compact(c)], profile="compact")
+        with oc.Part(self.tmp / "c.h5") as p:
+            self.assertEqual(p.read("c").steps, {"a": 1.0})
+
+    def test_whatever_the_master_accepts_the_compact_copy_accepts(self):
+        """Rounding can carry a value over a power of two, where float32 becomes coarser."""
+        one = np.ones((1, 4, 4), bool)
+        for key in (None, (1, 2), (3, 4), (5, 6)):
+            for n, top in enumerate((2**24 - 1, 2**24 - 2, 2**24, 2**24 + 2, 2**23 - 1, 2**25 - 2)):
+                c = oc.Cell("c", {"a": np.full(one.shape, top, "f8")}, one, steps={"a": 4.0}, keys={"a": key} if key else {})
+                m = self.tmp / f"{key}{n}.h5"
+                try:
+                    oc.write_part(m, [c])
+                except ValueError as e:
+                    self.assertIn("finer than float32", str(e))
+                    continue
+                with oc.Part(m) as p:
+                    back = p.read("c")
+                self.assertEqual(oc.verify_cell(c, back), [])
+                oc.write_part(self.tmp / f"{key}{n}c.h5", [oc.compact(back)], profile="compact")
+
+
+class Limits(Base):
+    def test_values_beyond_float32(self):
+        one = np.ones((1, 2, 2), bool)
+        with self.assertRaises(ValueError):
+            oc.write_part(self.tmp / "x.h5", [oc.Cell("c", {"a": np.full(one.shape, 1e40)}, one, steps={"a": 1e33})])
+
+    def test_only_the_last_line_of_the_lineage_can_be_incomplete(self):
+        f = self.tmp / "l.jsonl"
+        f.write_bytes(b'{"a": 1}\n{"b"\r{"c": 3}\n{"d": 4}\n')
+        with self.assertRaisesRegex(ValueError, "line 2 is damaged"):
+            read_ledger(f)
+        f.write_bytes(b'{"a": 1}\r\n{"b": 2}\n{"c"\r')
+        self.assertEqual(read_ledger(f), ([{"a": 1}, {"b": 2}], 19, 24))
+
+
 class Scale(Base):
     def test_more_files_than_may_be_open(self):
         c = oc.read_capsule(make_capsule(self.tmp / "c"))
@@ -224,9 +302,8 @@ class Certificate(unittest.TestCase):
 
     def test_step_finer_than_float32(self):
         one = np.ones((2, 9, 9), bool)
-        from omegacen.model import check_cell
-        with self.assertRaisesRegex(ValueError, "finer than float32"):
-            check_cell(oc.Cell("c", {"a": np.full(one.shape, 60000, "f4")}, one, steps={"a": 2.0**-12}))
+        with tempfile.TemporaryDirectory() as t, self.assertRaisesRegex(ValueError, "finer than float32"):
+            oc.write_part(Path(t) / "x.h5", [oc.Cell("c", {"a": np.full(one.shape, 60000, "f4")}, one, steps={"a": 2.0**-12})])
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ def check_manifest(folder, hashes):
     manifest = Path(folder) / "manifest.json"
     if not manifest.is_file():
         return
-    for name, meta in json.loads(manifest.read_text())["files"].items():
+    for name, meta in json.loads(manifest.read_text(encoding="utf-8"))["files"].items():
         if name not in hashes:
             # Large tables that repeat the arrays may be left out on purpose.
             if name.startswith("matrices/"):
@@ -84,7 +84,7 @@ def read_capsule(folder, exact=False, steps=None, dither=True):
     folder = Path(folder)
     hashes = file_hashes(folder)
     check_manifest(folder, hashes)
-    settings = json.loads((folder / SETTINGS).read_text())
+    settings = json.loads((folder / SETTINGS).read_text(encoding="utf-8"))
     meta = settings["cell"]
     n_channels, *shape = meta["crop_shape_czyx"]
     role = {k: v - 1 for k, v in meta["channel_roles_1based"].items()}
@@ -117,7 +117,7 @@ def read_capsule(folder, exact=False, steps=None, dither=True):
     for f in [folder / "features/all_measurements.csv", *sorted((folder / "features/shells").glob("*_measurements.csv"))]:
         prefix = "" if f.name == "all_measurements.csv" else f.name.removesuffix("_measurements.csv") + "/"
         if f.is_file():
-            with f.open(newline="") as h:
+            with f.open(newline="", encoding="utf-8-sig") as h:
                 for r in csv.DictReader(h):
                     if prefix + r["feature"] in features:
                         raise ValueError(f"{f.name}: repeated feature {r['feature']}")

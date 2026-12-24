@@ -11,7 +11,10 @@ Hardened after deliberate attempts to break it. Each case is now a test in `test
 - A master of more than about 250 files could not be opened. At most 32 files are now open at once.
 - A lineage file cut short by a crash blocked every later run. It is now repaired.
 - An unforeseen error in one input stopped all others. Only that input is now rejected.
-- Damaged compact copies are found by `audit` and rebuilt by `run`; a run stops early when the disk is nearly full.
+- `audit` reads every value of the compact copies. `run` rebuilds copies that are missing or cannot be opened; delete one with damaged values and it is rebuilt too.
+- Settings, lineage and tables are UTF-8 on every system. A complete line in the lineage file is never removed.
+- A rounded `raw_` channel in a plain table, or a value rounded over a power of two, no longer stops the compact copy.
+- A run stops early when the disk is nearly full.
 - `extract --csv` gives a plain table its original coordinates back, and `certify` works on plain tables.
 - With one worker, scripts and notebooks no longer need a main guard.
 
