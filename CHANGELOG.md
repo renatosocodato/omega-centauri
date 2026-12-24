@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0 (2026-12-24)
+
+Hardened after deliberate attempts to break it. Each case is now a test in `tests/test_adversarial.py`.
+
+- A changed bit in a file's structure could give wrong values without an error. New files carry checksums on structure as well as on values.
+- The master could be overwritten when the compact folder was the same folder. The two must now be separate.
+- A channel role of 0, or two roles for one channel, silently picked the wrong channel. Now refused.
+- Cell ids with slashes could write outside the output folder, and links inside a capsule folder could bring in other files. Both are refused.
+- A master of more than about 250 files could not be opened. At most 32 files are now open at once.
+- A lineage file cut short by a crash blocked every later run. It is now repaired.
+- An unforeseen error in one input stopped all others. Only that input is now rejected.
+- Damaged compact copies are found by `audit` and rebuilt by `run`; a run stops early when the disk is nearly full.
+- With one worker, scripts and notebooks no longer need a main guard.
+
 ## 0.2.0 (2026-12-24)
 
 - Subtractive dither for rounded channels (format version 2; version 1 is still read).

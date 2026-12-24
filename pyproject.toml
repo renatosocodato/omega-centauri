@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omega-centauri"
-version = "0.2.0"
+version = "0.3.0"
 description = "Collapse per-voxel CSV tables of segmented 3D cells into small, verified HDF5 master files"
 readme = "README.md"
 license = "MIT"

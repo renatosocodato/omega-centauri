@@ -2,6 +2,7 @@
 import hashlib
 import os
 import tempfile
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import h5py
 import numpy as np
 
 from .dither import quantize, restore
-from .model import Cell
+from .model import Cell, check_cell
 
 FORMAT, FORMAT_VERSION = "omegacen", 2  # version 1 had no dither; both are read
 CHUNK = 65536
@@ -35,14 +36,10 @@ class _Column:
 def _encode(cell, name):
     image, step = cell.images[name], cell.steps.get(name)
     v = image[cell.support]
-    if v.dtype.kind == "f" and not np.isfinite(v).all():
-        raise ValueError(f"{cell.id}: non-finite value in {name}")
     if not step:
         return v
     key = cell.keys.get(name)
     v = quantize(v, step, key, None if key is None else np.flatnonzero(cell.support))
-    if np.abs(v).max(initial=0) >= 2**31:
-        raise ValueError(f"{cell.id}: {name} is too large for step {step}")
     return v.astype("i4")
 
 
@@ -57,13 +54,15 @@ def write_part(path, cells, profile="master"):
     os.close(fd)
     rows, columns, blobs, links, feature_index, table, seen = [], {}, {}, [], {}, None, set()
     try:
-        with h5py.File(tmp, "w", libver=("earliest", "v110")) as h:
+        # The v110 layout puts a checksum on every attribute and index; FILTERS put one on every block of values.
+        with h5py.File(tmp, "w", libver=("v110", "v110")) as h:
             h.attrs.update(format=FORMAT, format_version=FORMAT_VERSION, profile=profile, software="omegacen " + __version__,
                            created_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
             groups = {k: h.create_group(k) for k in ("images", "masks", "documents")}
             store = groups["documents"].create_dataset("bytes", (0,), "u1", maxshape=(None,), chunks=(CHUNK,), **FILTERS)
 
             for i, cell in enumerate(cells):
+                check_cell(cell)
                 if cell.id in seen:
                     raise ValueError(f"repeated cell {cell.id}")
                 seen.add(cell.id)
@@ -137,14 +136,41 @@ def write_part(path, cells, profile="master"):
 
 
 class Part:
-    """One Omega Centauri file."""
+    """One Omega Centauri file. At most MAX_OPEN files stay open; others reopen when needed."""
+
+    MAX_OPEN = 32
+    _open = OrderedDict()
 
     def __init__(self, path):
-        self.path = Path(path)
-        self.h = h5py.File(path, "r")
+        self.path, self._h, self._closed = Path(path), None, False
+        try:
+            self._load()
+        except Exception as e:  # a damaged file can fail in many ways
+            self.close()
+            if isinstance(e, FileNotFoundError):
+                raise
+            raise ValueError(f"{path}: damaged, or not an Omega Centauri file ({e})") from None
+
+    @property
+    def h(self):
+        if self._closed:
+            raise ValueError(f"{self.path} is closed")
+        if self._h is None:
+            self._h = h5py.File(self.path, "r")
+        Part._open[id(self)] = self
+        Part._open.move_to_end(id(self))
+        while len(Part._open) > self.MAX_OPEN:
+            Part._open.popitem(last=False)[1]._release()
+        return self._h
+
+    def _release(self):
+        if self._h is not None:
+            self._h.close()
+            self._h = None
+
+    def _load(self):
         if self.h.attrs.get("format") != FORMAT or self.h.attrs.get("format_version") not in (1, FORMAT_VERSION):
-            self.h.close()
-            raise ValueError(f"{path}: not an Omega Centauri file of version {FORMAT_VERSION} or earlier")
+            raise ValueError(f"{self.path}: not an Omega Centauri file of version {FORMAT_VERSION} or earlier")
         self.cells = {k: v[...] for k, v in self.h["cells"].items()}
         self.ids = [i.decode() for i in self.cells["id"]]
         self._row = {c: i for i, c in enumerate(self.ids)}
@@ -158,7 +184,9 @@ class Part:
         self.close()
 
     def close(self):
-        self.h.close()
+        Part._open.pop(id(self), None)
+        self._release()
+        self._closed = True
 
     @property
     def image_names(self):
@@ -220,6 +248,8 @@ class Master:
     """A folder of Omega Centauri files read as one dataset."""
 
     def __init__(self, folder):
+        if not Path(folder).is_dir():
+            raise FileNotFoundError(f"no such folder: {folder}")
         self.parts = [Part(p) for p in sorted(Path(folder).glob("*.h5"))]
         self._where = {}
         for part in self.parts:

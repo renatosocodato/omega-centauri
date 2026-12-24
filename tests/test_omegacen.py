@@ -161,7 +161,7 @@ class Sources(Base):
                 list(oc.read_table(self.tmp / "b.csv", dtype="uint16"))
 
 
-class Pipeline(Base):
+class PipelineBase(Base):
     def setUp(self):
         super().setUp()
         self.config = self.tmp / "omegacen.toml"
@@ -187,6 +187,8 @@ class Pipeline(Base):
         self.assertIn(old, text)
         self.config.write_text(text.replace(old, new))
 
+
+class Pipeline(PipelineBase):
     def test_new_cells_only_and_lineage(self):
         self.zip(make_capsule(self.tmp / "z1", 1), "one.zip")
         make_capsule(self.inbox / "two", 2, 2, csv_only=True)  # no raw channels: goes to its own file

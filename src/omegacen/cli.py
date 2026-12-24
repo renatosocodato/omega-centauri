@@ -54,6 +54,8 @@ def _open(path):
 
 
 def extract(source, cell_id, out, table):
+    if Path(cell_id).name != cell_id or cell_id in (".", ".."):
+        raise ValueError(f"unsafe cell id: {cell_id!r}")
     out = Path(out) / cell_id
     out.mkdir(parents=True, exist_ok=False)
     with _open(source) as s:
