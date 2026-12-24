@@ -230,7 +230,7 @@ def check_space(folder, batch, prints):
 def compact_ok(path, ids):
     try:
         with Part(path) as p:
-            return p.h.attrs["profile"] == "compact" and p.ids == ids
+            return p.profile == "compact" and p.ids == ids
     except (OSError, ValueError):
         return False
 

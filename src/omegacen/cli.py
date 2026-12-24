@@ -127,7 +127,7 @@ def main(argv=None):
                 parts = s.parts if isinstance(s, Master) else [s]
                 for p in parts:
                     size = p.path.stat().st_size
-                    print(f"{p.path.name}  {p.h.attrs['profile']}  {len(p.ids)} cells  {size / 1e6:.2f} MB  {size / len(p.ids) / 1e6:.2f} MB per cell"
+                    print(f"{p.path.name}  {p.profile}  {len(p.ids)} cells  {size / 1e6:.2f} MB  {size / len(p.ids) / 1e6:.2f} MB per cell"
                           f"  images: {', '.join(p.image_names)}  features: {len(p.feature_names)}")
     except (OSError, ValueError, KeyError, RuntimeError) as e:
         print(f"omegacen: {e}", file=sys.stderr)

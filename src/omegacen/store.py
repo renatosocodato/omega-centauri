@@ -1,4 +1,5 @@
 """Write, read and verify Omega Centauri files. The layout is described in FORMAT.md."""
+import functools
 import hashlib
 import os
 import tempfile
@@ -56,8 +57,10 @@ def write_part(path, cells, profile="master"):
     try:
         # The v110 layout puts a checksum on every attribute and index; FILTERS put one on every block of values.
         with h5py.File(tmp, "w", libver=("v110", "v110")) as h:
-            h.attrs.update(format=FORMAT, format_version=FORMAT_VERSION, profile=profile, software="omegacen " + __version__,
-                           created_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            about = dict(format=FORMAT, profile=profile, software="omegacen " + __version__,
+                         created_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            # Fixed-length text sits in the checksummed header; ordinary Python text would not.
+            h.attrs.update({k: np.bytes_(v) for k, v in about.items()}, format_version=FORMAT_VERSION)
             groups = {k: h.create_group(k) for k in ("images", "masks", "documents")}
             store = groups["documents"].create_dataset("bytes", (0,), "u1", maxshape=(None,), chunks=(CHUNK,), **FILTERS)
 
@@ -135,6 +138,21 @@ def write_part(path, cells, profile="master"):
     return path
 
 
+def _guarded(f):
+    """Whatever a damaged file makes HDF5 or NumPy raise, say that the file is damaged."""
+    @functools.wraps(f)
+    def run(self, *args, **options):
+        if self._closed:
+            raise ValueError(f"{self.path} is closed")
+        try:
+            return f(self, *args, **options)
+        except MemoryError:
+            raise
+        except Exception as e:
+            raise ValueError(f"{self.path}: damaged ({type(e).__name__}: {e})") from e
+    return run
+
+
 class Part:
     """One Omega Centauri file. At most MAX_OPEN files stay open; others reopen when needed."""
 
@@ -169,7 +187,9 @@ class Part:
             self._h = None
 
     def _load(self):
-        if self.h.attrs.get("format") != FORMAT or self.h.attrs.get("format_version") not in (1, FORMAT_VERSION):
+        text = {k: v.decode() if isinstance(v, bytes) else str(v) for k, v in self.h.attrs.items()}  # version 1 had plain text
+        self.profile = text.get("profile")
+        if text.get("format") != FORMAT or self.profile not in ("master", "compact") or self.h.attrs.get("format_version") not in (1, FORMAT_VERSION):
             raise ValueError(f"{self.path}: not an Omega Centauri file of version {FORMAT_VERSION} or earlier")
         self.cells = {k: v[...] for k, v in self.h["cells"].items()}
         self.ids = [i.decode() for i in self.cells["id"]]
@@ -196,6 +216,7 @@ class Part:
     def feature_names(self):
         return [n.decode() for n in self.h["features/names"][...]] if "features" in self.h else []
 
+    @_guarded
     def features(self):
         """All cells at once: array of shape (cells, features)."""
         return self.h["features/values"][...] if "features" in self.h else np.empty((len(self.ids), 0), "f4")
@@ -205,12 +226,16 @@ class Part:
         return np.unpackbits(self.h["masks"][name]["values"][a:a + (n + 7) // 8], count=n).astype(bool).reshape(shape)
 
     def documents(self, cell_id):
+        return self._documents(self._row[cell_id])
+
+    @_guarded
+    def _documents(self, i):
         if "link_cell" not in self.h["documents"]:
             return {}
         if self._docs is None:
             self._docs = {k: v[...] for k, v in self.h["documents"].items() if k != "bytes"}
         d, out = self._docs, {}
-        for k in np.flatnonzero(d["link_cell"] == self._row[cell_id]):
+        for k in np.flatnonzero(d["link_cell"] == i):
             a, n = (int(d[c][d["link_document"][k]]) for c in ("start", "count"))
             out[d["link_name"][k].decode()] = self.h["documents/bytes"][a:a + n].tobytes()
         return out
@@ -218,6 +243,13 @@ class Part:
     def read(self, cell_id, images=None, documents=True):
         """Return a Cell. Pass `images` to load only some of them."""
         i = self._row[cell_id]
+        for name in images or ():
+            if ("images", name) not in self._start:
+                raise KeyError(f"no channel {name!r}; there are {', '.join(self.image_names)}")
+        return self._read(cell_id, i, images, documents)
+
+    @_guarded
+    def _read(self, cell_id, i, images, documents):
         shape = tuple(int(n) for n in self.cells["shape_zyx"][i])
         masks = {n: self._mask(n, i, shape) for g, n in self._start if g == "masks" and self._start[g, n][i] >= 0}
         support, out, steps, keys = masks.pop("support"), {}, {}, {}

@@ -110,9 +110,9 @@ With a `[table]` section in `omegacen.toml`, any CSV with one row per voxel is a
 
 ## Limits
 
-- Version 0.2; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
+- Version 0.3; the format may change before 1.0. See [FORMAT.md](https://github.com/renatosocodato/omega-centauri/blob/main/FORMAT.md).
 - Capsule calibration must use the `multiplicative` method.
-- Tested on macOS; the run lock does not work on Windows.
+- Tested on Linux, macOS and Windows. On Windows nothing prevents two runs at once in the same folder.
 - The background in compact files is limited to a 3-pixel margin.
 
 ## Related work

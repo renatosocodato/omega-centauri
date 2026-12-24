@@ -31,8 +31,8 @@ class Damage(Base):
             try:
                 with oc.Part(x) as p:
                     got = p.read(c.id)
-                    self.assertEqual((oc.verify_cell(c, got), got.steps, got.keys, p.h.attrs["profile"]), ([], c.steps, c.keys, "master"))
-            except (OSError, ValueError, KeyError, RuntimeError):
+                    self.assertEqual((oc.verify_cell(c, got), got.steps, got.keys, p.profile), ([], c.steps, c.keys, "master"))
+            except (OSError, ValueError):
                 caught += 1
         self.assertGreater(caught, 100)
 
